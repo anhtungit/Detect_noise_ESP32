@@ -455,11 +455,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   </div>
   <script>
     let currentFilter = 'all';
+    let lastEventsKey = '';
     function setFilter(f, btn) {
       currentFilter = f;
+      lastEventsKey = '';
       document.querySelectorAll('.toolbar .btn').forEach(b => b.classList.remove('active'));
       if (btn) btn.classList.add('active');
-      loadEvents();
+      loadEvents(true);
     }
     async function sendTg(id) {
       const res = await fetch('/api/events/' + id + '/telegram', { method: 'POST' });
@@ -482,9 +484,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       document.getElementById('stFalse').textContent = stats.false_alarms + ' (' + stats.false_alarm_rate_pct + '%)';
       document.getElementById('stMs').textContent = stats.avg_inference_ms + ' ms';
     }
-    async function loadEvents() {
-      const rows = await fetch('/api/events?filter=' + currentFilter).then(r => r.json());
+    async function loadEvents(force = false) {
       const list = document.getElementById('eventList');
+      if (!force && Array.from(list.querySelectorAll('audio')).some(a => !a.paused && !a.ended)) {
+        return;
+      }
+      const rows = await fetch('/api/events?filter=' + currentFilter).then(r => r.json());
+      const nextKey = currentFilter + ':' + JSON.stringify(rows);
+      if (!force && nextKey === lastEventsKey) {
+        return;
+      }
+      lastEventsKey = nextKey;
       if (!rows.length) { list.innerHTML = '<div class="stat-card">Chưa có sự kiện nào.</div>'; return; }
       list.innerHTML = rows.map(ev => `
         <div class="event-card">

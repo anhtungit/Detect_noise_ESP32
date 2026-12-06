@@ -10,24 +10,37 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
-import struct
 import threading
 import time
 import wave
+import numpy as np
 import websockets
 
 
 def build_sample_wav_bytes(duration_sec=3, sample_rate=48000):
-    """Tạo file WAV PCM mono 16-bit 48kHz hợp lệ trong RAM."""
+    """Tạo file WAV PCM mono 16-bit 48kHz có tiếng còi xe mô phỏng ở giữa đoạn 3s."""
     n_samples = duration_sec * sample_rate
+    t = np.arange(n_samples, dtype=np.float32) / float(sample_rate)
+
+    # Tiếng nền nhẹ suốt 3 giây
+    signal = 0.02 * np.sin(2.0 * np.pi * 120.0 * t)
+
+    # Tiếng còi xe 2 tông (440 Hz + 554 Hz) từ 1.1s đến 2.1s với fade-in/fade-out mượt
+    horn_mask = (t >= 1.1) & (t <= 2.1)
+    env = np.zeros_like(t)
+    horn_t = t[horn_mask] - 1.1
+    fade = np.minimum(1.0, np.minimum(horn_t / 0.05, (1.0 - horn_t) / 0.05))
+    env[horn_mask] = fade
+    horn = 0.35 * (0.55 * np.sin(2.0 * np.pi * 440.0 * t) + 0.45 * np.sin(2.0 * np.pi * 554.0 * t))
+    signal += env * horn
+
+    pcm = np.clip(signal * 32767.0, -32768, 32767).astype("<i2")
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
         wf.setframerate(sample_rate)
-        # Tín hiệu im lặng + xung nhẹ để trình phát audio hoạt động
-        frame = struct.pack("<h", 0) * n_samples
-        wf.writeframes(frame)
+        wf.writeframes(pcm.tobytes())
     return buf.getvalue()
 
 
