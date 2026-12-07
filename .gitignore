@@ -6,5 +6,7 @@ __pycache__/
 .vscode/
 .agents/
 output/
+evidence/
+.env
 *.swp
 *.bak
