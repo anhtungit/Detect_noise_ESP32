@@ -3,11 +3,14 @@
 #include <telegram_config.h>
 #include <camera_manager.h>
 #include <audio_recorder.h>
+#include <ArduinoJson.h>
 
 WebManager* WebManager::_instance = nullptr;
 
 WebManager::WebManager()
-  : _server(80), _webSocket(81), _settingsCallback(nullptr), _camManager(nullptr), _audioRecorder(nullptr) {
+  : _server(80), _webSocket(81), _settingsCallback(nullptr), _camManager(nullptr), _audioRecorder(nullptr),
+    _settings{DEFAULT_ROAD_WIDTH_CM, DEFAULT_THRESHOLD_DB, LANE_1_MAX_PCT, LANE_2_MAX_PCT, 2500},
+    _nextEventId(0), _lastEventId(0), _lastReconnectAttempt(0), _preferencesReady(false), _ntpConfigured(false) {
   _instance = this;
 }
 
@@ -18,22 +21,30 @@ void WebManager::onWebSocketEvent(uint8_t num, WStype_t type, uint8_t * payload,
 }
 
 void WebManager::handleWebSocket(uint8_t num, WStype_t type, uint8_t * payload, size_t length) {
-  if (type == WStype_TEXT) {
-    String msg((char*)payload, length);
+  if (type == WStype_CONNECTED) {
+    sendConfig(num);
+    return;
+  }
 
-    // Đồng bộ thời gian thực từ trình duyệt vào RTC của ESP32
-    int timeIdx = msg.indexOf("\"time\":");
-    if (timeIdx >= 0) {
-      time_t sec = (time_t)msg.substring(timeIdx + 7).toInt();
-      if (sec > 1700000000) {
-        struct timeval tv = { .tv_sec = sec, .tv_usec = 0 };
+  if (type == WStype_TEXT) {
+    JsonDocument message;
+    DeserializationError parseError = deserializeJson(message, payload, length);
+    if (parseError) {
+      _webSocket.sendTXT(num, "{\"error\":\"invalid_json\"}");
+      return;
+    }
+
+    const char* command = message["cmd"] | "";
+    if (message["time"].is<uint32_t>()) {
+      const uint32_t seconds = message["time"].as<uint32_t>();
+      if (seconds > 1700000000UL) {
+        struct timeval tv = { .tv_sec = (time_t)seconds, .tv_usec = 0 };
         settimeofday(&tv, NULL);
-        Serial.printf("[WebManager] Đã đồng bộ giờ thực RTC: %lld\n", (long long)sec);
+        Serial.printf("[WebManager] Đã đồng bộ giờ thực RTC: %lu\n", (unsigned long)seconds);
       }
     }
 
-    // Lệnh chụp ảnh thử từ Web
-    if (msg.indexOf("\"cmd\":\"capture\"") >= 0) {
+    if (strcmp(command, "capture") == 0) {
       if (_camManager) {
         if (!_camManager->isInitialized()) {
           _camManager->begin();
@@ -51,25 +62,44 @@ void WebManager::handleWebSocket(uint8_t num, WStype_t type, uint8_t * payload, 
       }
     }
 
-    // Parse "width" value
-    int wIdx = msg.indexOf("\"width\":");
-    int tIdx = msg.indexOf("\"thresh\":");
-    if (wIdx >= 0 && tIdx >= 0) {
-      // Tìm giá trị số ngay sau "width": và "thresh":
-      float newW = 0.0f, newT = 0.0f;
-      int wValStart = wIdx + 8;
-      int tValStart = tIdx + 9;
-
-      // Bỏ qua khoảng trắng
-      while (wValStart < (int)msg.length() && msg[wValStart] == ' ') wValStart++;
-      while (tValStart < (int)msg.length() && msg[tValStart] == ' ') tValStart++;
-
-      newW = msg.substring(wValStart).toFloat();
-      newT = msg.substring(tValStart).toFloat();
-
-      if (newW > 0.0f && newT > 0.0f && _settingsCallback) {
-        _settingsCallback(newW, newT);
+    if (strcmp(command, "set") == 0) {
+      DeviceSettings updated = _settings;
+      bool hasSetting = false;
+      const auto readFloat = [&message, &hasSetting](const char* key, float& value) {
+        if (message[key].isNull()) return true;
+        if (!message[key].is<float>()) return false;
+        value = message[key].as<float>();
+        hasSetting = true;
+        return true;
+      };
+      if (!readFloat("width", updated.roadWidthCm) ||
+          !readFloat("roadWidth", updated.roadWidthCm) ||
+          !readFloat("thresh", updated.thresholdDb) ||
+          !readFloat("thresholdDb", updated.thresholdDb) ||
+          !readFloat("lane1Pct", updated.lane1Pct) ||
+          !readFloat("lane2Pct", updated.lane2Pct)) {
+        _webSocket.sendTXT(num, "{\"error\":\"invalid_config\"}");
+        return;
       }
+      if (!message["cooldownMs"].isNull()) {
+        if (!message["cooldownMs"].is<uint32_t>()) {
+          _webSocket.sendTXT(num, "{\"error\":\"invalid_config\"}");
+          return;
+        }
+        updated.cooldownMs = message["cooldownMs"].as<uint32_t>();
+        hasSetting = true;
+      }
+
+      if (!hasSetting || !isValidSettings(updated)) {
+        _webSocket.sendTXT(num, "{\"error\":\"invalid_config\"}");
+        return;
+      }
+      if (!saveSettings(updated)) {
+        _webSocket.sendTXT(num, "{\"error\":\"config_save_failed\"}");
+        return;
+      }
+      applySettings(updated);
+      broadcastConfig();
     }
   }
 }
@@ -110,6 +140,87 @@ void WebManager::handleAudio() {
   _server.send(404, "text/plain", "Chua co file ghi am");
 }
 
+void WebManager::handleConfig() {
+  JsonDocument document;
+  JsonObject config = document["config"].to<JsonObject>();
+  config["roadWidth"] = _settings.roadWidthCm;
+  config["thresholdDb"] = _settings.thresholdDb;
+  config["lane1Pct"] = _settings.lane1Pct;
+  config["lane2Pct"] = _settings.lane2Pct;
+  config["cooldownMs"] = _settings.cooldownMs;
+  String json;
+  serializeJson(document, json);
+  _server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+  _server.send(200, "application/json; charset=utf-8", json);
+}
+
+void WebManager::sendConfig(uint8_t clientNum) {
+  JsonDocument document;
+  JsonObject config = document["config"].to<JsonObject>();
+  config["roadWidth"] = _settings.roadWidthCm;
+  config["thresholdDb"] = _settings.thresholdDb;
+  config["lane1Pct"] = _settings.lane1Pct;
+  config["lane2Pct"] = _settings.lane2Pct;
+  config["cooldownMs"] = _settings.cooldownMs;
+  String json;
+  serializeJson(document, json);
+  _webSocket.sendTXT(clientNum, json);
+}
+
+void WebManager::broadcastConfig() {
+  JsonDocument document;
+  JsonObject config = document["config"].to<JsonObject>();
+  config["roadWidth"] = _settings.roadWidthCm;
+  config["thresholdDb"] = _settings.thresholdDb;
+  config["lane1Pct"] = _settings.lane1Pct;
+  config["lane2Pct"] = _settings.lane2Pct;
+  config["cooldownMs"] = _settings.cooldownMs;
+  String json;
+  serializeJson(document, json);
+  _webSocket.broadcastTXT(json);
+}
+
+bool WebManager::isValidSettings(const DeviceSettings& settings) const {
+  return settings.roadWidthCm >= 10.0f && settings.roadWidthCm <= 100.0f &&
+    settings.thresholdDb >= 40.0f && settings.thresholdDb <= 120.0f &&
+    settings.lane1Pct >= 0.0f && settings.lane1Pct < settings.lane2Pct &&
+    settings.lane2Pct <= 100.0f && settings.cooldownMs >= 2000 &&
+    settings.cooldownMs <= 3000;
+}
+
+bool WebManager::saveSettings(const DeviceSettings& settings) {
+  if (!_preferencesReady) {
+    Serial.println("[WebManager] LỖI: NVS chưa sẵn sàng, không thể lưu cấu hình.");
+    return false;
+  }
+
+  JsonDocument document;
+  document["roadWidth"] = settings.roadWidthCm;
+  document["thresholdDb"] = settings.thresholdDb;
+  document["lane1Pct"] = settings.lane1Pct;
+  document["lane2Pct"] = settings.lane2Pct;
+  document["cooldownMs"] = settings.cooldownMs;
+  String json;
+  serializeJson(document, json);
+  if (_preferences.putString("settings", json) == 0) {
+    Serial.println("[WebManager] LỖI: Không ghi được cấu hình vào NVS.");
+    return false;
+  }
+  return true;
+}
+
+void WebManager::applySettings(const DeviceSettings& settings) {
+  _settings = settings;
+  if (_settingsCallback) _settingsCallback(_settings);
+}
+
+void WebManager::startNtpSync() {
+  if (WiFi.status() != WL_CONNECTED || _ntpConfigured) return;
+  configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+  _ntpConfigured = true;
+  Serial.println("[WebManager] Đã yêu cầu đồng bộ thời gian qua NTP.");
+}
+
 void WebManager::handleTelegramConfig() {
   char jsonBuf[384];
   snprintf(jsonBuf, sizeof(jsonBuf),
@@ -122,7 +233,35 @@ void WebManager::handleTelegramConfig() {
 }
 
 void WebManager::begin() {
+  _preferencesReady = _preferences.begin("noise-config", false);
+  if (!_preferencesReady) {
+    Serial.println("[WebManager] LỖI: Không mở được NVS, dùng cấu hình mặc định.");
+  } else {
+    String stored = _preferences.getString("settings", "");
+    if (stored.length() > 0) {
+      JsonDocument document;
+      DeserializationError parseError = deserializeJson(document, stored);
+      DeviceSettings saved = _settings;
+      if (!parseError) {
+        saved.roadWidthCm = document["roadWidth"] | saved.roadWidthCm;
+        saved.thresholdDb = document["thresholdDb"] | saved.thresholdDb;
+        saved.lane1Pct = document["lane1Pct"] | saved.lane1Pct;
+        saved.lane2Pct = document["lane2Pct"] | saved.lane2Pct;
+        saved.cooldownMs = document["cooldownMs"] | saved.cooldownMs;
+        if (isValidSettings(saved)) {
+          _settings = saved;
+        } else {
+          Serial.println("[WebManager] LỖI: Cấu hình NVS không hợp lệ, dùng mặc định.");
+        }
+      } else {
+        Serial.println("[WebManager] LỖI: Không đọc được cấu hình NVS, dùng mặc định.");
+      }
+    }
+  }
+  applySettings(_settings);
+
   WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
   WiFi.begin(WIFI_STA_SSID, WIFI_STA_PASS);
 
   Serial.println("\n-------------------------------------------------------");
@@ -139,10 +278,12 @@ void WebManager::begin() {
     Serial.println("\n[WebManager] Da ket noi Wi-Fi thanh cong!");
     Serial.print("[WebManager] Dia chi IP STA:   http://");
     Serial.println(WiFi.localIP());
+    startNtpSync();
   } else {
     Serial.println("\n[WebManager] Khong the ket noi Wi-Fi! Bat che do AP du phong...");
-    WiFi.mode(WIFI_AP);
+    WiFi.mode(WIFI_AP_STA);
     WiFi.softAP(AP_SSID_NAME, AP_PASSWORD);
+    WiFi.begin(WIFI_STA_SSID, WIFI_STA_PASS);
     delay(100);
     Serial.print("[WebManager] Dia chi Web AP:   http://");
     Serial.println(WiFi.softAPIP());
@@ -156,6 +297,7 @@ void WebManager::begin() {
   _server.on("/", [this]() { this->handleRoot(); });
   _server.on("/photo.jpg", [this]() { this->handlePhoto(); });
   _server.on("/audio.wav", [this]() { this->handleAudio(); });
+  _server.on("/config", [this]() { this->handleConfig(); });
   _server.on("/telegram_config.json", [this]() { this->handleTelegramConfig(); });
   _server.begin();
 
@@ -167,6 +309,16 @@ void WebManager::begin() {
 void WebManager::handle() {
   _server.handleClient();
   _webSocket.loop();
+  if (WiFi.status() == WL_CONNECTED) {
+    startNtpSync();
+  } else {
+    _ntpConfigured = false;
+    const uint32_t now = millis();
+    if (now - _lastReconnectAttempt >= 10000) {
+      _lastReconnectAttempt = now;
+      WiFi.reconnect();
+    }
+  }
 }
 
 uint8_t WebManager::connectedClients() const {
@@ -174,18 +326,20 @@ uint8_t WebManager::connectedClients() const {
 }
 
 void WebManager::broadcastEvent(const NoiseEvent& ev) {
-  if (connectedClients() == 0) return;
+  _lastEventId = ++_nextEventId;
 
   char jsonBuf[384];
   snprintf(jsonBuf, sizeof(jsonBuf),
-    "{\"event\":{\"db\":%.1f,\"m1\":%.1f,\"m2\":%.1f,\"tdoa\":%.1f,\"pos\":%.1f,\"pct\":%.1f,\"lane\":%u,\"photo\":1}}",
-    ev.maxDb, ev.db1, ev.db2, ev.timeDiffUs, ev.positionCm, ev.positionPercent, (unsigned int)ev.lane);
+    "{\"event\":{\"id\":%lu,\"db\":%.1f,\"m1\":%.1f,\"m2\":%.1f,\"tdoa\":%.1f,\"pos\":%.1f,\"pct\":%.1f,\"lane\":%u,\"corr\":%.3f,\"photo\":1}}",
+    (unsigned long)_lastEventId, ev.maxDb, ev.db1, ev.db2, ev.timeDiffUs, ev.positionCm,
+    ev.positionPercent, (unsigned int)ev.lane, constrain(ev.correlation, 0.0f, 1.0f));
   _webSocket.broadcastTXT(jsonBuf);
 }
 
 void WebManager::broadcastAudioReady() {
-  if (connectedClients() == 0) return;
-  _webSocket.broadcastTXT("{\"audio_ready\":1}");
+  char jsonBuf[64];
+  snprintf(jsonBuf, sizeof(jsonBuf), "{\"audio_ready\":1,\"id\":%lu}", (unsigned long)_lastEventId);
+  _webSocket.broadcastTXT(jsonBuf);
 }
 
 void WebManager::broadcastLiveDb(float db1, float db2) {

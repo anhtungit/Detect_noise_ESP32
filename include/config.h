@@ -32,8 +32,10 @@
 // - Mic 2 (Lề Phải): chân L/R nối 3.3V (Right)
 
 // ===== CẤU HÌNH WI-FI (STATION & DỰ PHÒNG AP) =====
-#define WIFI_STA_SSID         "local_nitro5"
-#define WIFI_STA_PASS         "12345678"
+// #define WIFI_STA_SSID         "local_nitro5"
+// #define WIFI_STA_PASS         "12345678"
+#define WIFI_STA_SSID         "VNPT-HIEU"
+#define WIFI_STA_PASS         "hieu592001"
 #define AP_SSID_NAME          "ESP32-Audio-Spectrum"
 #define AP_PASSWORD           "12345678"
 #define MDNS_HOST_NAME        "esp32"
@@ -72,6 +74,7 @@ struct NoiseEvent {
   float timeDiffUs;      // Độ lệch thời gian (micro-giây)
   float positionCm;      // Vị trí tiếng ồn tính từ Mic 1 (cm)
   float positionPercent; // Vị trí % (0% = Mic 1, 100% = Mic 2)
+  float correlation;     // Độ tương quan chéo tốt nhất, từ 0.0 đến 1.0
   uint8_t lane;          // Phân loại làn (1: Trái, 2: Giữa, 3: Phải)
   uint32_t timestamp;
 };

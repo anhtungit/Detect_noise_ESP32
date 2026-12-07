@@ -11,8 +11,7 @@ public:
   // Xử lý một chu kỳ âm thanh và phát hiện tiếng ồn
   bool process(NoiseEvent& outEvent, float& outLiveDb1, float& outLiveDb2);
 
-  void setRoadWidth(float widthCm) { _roadWidthCm = widthCm; }
-  void setThreshold(float threshDb) { _thresholdDb = threshDb; }
+  void setSettings(float widthCm, float thresholdDb, float lane1Pct, float lane2Pct, uint32_t cooldownMs);
 
   float getRoadWidth() const { return _roadWidthCm; }
   float getThreshold() const { return _thresholdDb; }
@@ -25,6 +24,15 @@ private:
   bool _ready;
   float _roadWidthCm;
   float _thresholdDb;
+  float _lane1Pct;
+  float _lane2Pct;
+  uint32_t _cooldownMs;
+  bool _noiseActive;
+  bool _eventEmittedForBurst;
+  bool _hasEmittedEvent;
+  uint32_t _lastEventTime;
+  volatile bool _settingsChanged;
+  portMUX_TYPE _settingsMux;
 
   // Bộ tích lũy để lấy trung bình
   int _accumCount;
@@ -33,13 +41,28 @@ private:
   float _accumDb2;
   float _accumTimeDiffUs;
   float _accumPosCm;
-  uint32_t _lastTriggerTime;
+  float _accumCorrelation;
+  float _accumWeight;
 
   int32_t _rawBuffer[AUDIO_BUFFER_SAMPLES * 2];
   float _mic1Signal[AUDIO_BUFFER_SAMPLES];
   float _mic2Signal[AUDIO_BUFFER_SAMPLES];
+  float _filteredMic1[AUDIO_BUFFER_SAMPLES];
+  float _filteredMic2[AUDIO_BUFFER_SAMPLES];
+
+  struct BiquadState {
+    float x1;
+    float x2;
+    float y1;
+    float y2;
+  };
+  BiquadState _highPass1;
+  BiquadState _highPass2;
+  BiquadState _lowPass1;
+  BiquadState _lowPass2;
 
   // Thuật toán Tương Quan Chéo (Cross-Correlation)
-  int calculateBestLag(int maxDelaySamples, float& outMaxCorrelation);
+  float calculateBestLag(int maxDelaySamples, float& outMaxCorrelation);
+  void resetAccumulation();
 };
 

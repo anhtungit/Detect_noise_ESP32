@@ -4,12 +4,21 @@
 #include <WebServer.h>
 #include <WebSocketsServer.h>
 #include <ESPmDNS.h>
+#include <Preferences.h>
 #include "config.h"
 
 class CameraManager;
 class AudioRecorder;
 
-typedef void (*SettingsCallback)(float newRoadWidth, float newThreshold);
+struct DeviceSettings {
+  float roadWidthCm;
+  float thresholdDb;
+  float lane1Pct;
+  float lane2Pct;
+  uint32_t cooldownMs;
+};
+
+typedef void (*SettingsCallback)(const DeviceSettings& settings);
 
 class WebManager {
 public:
@@ -32,6 +41,13 @@ private:
   SettingsCallback _settingsCallback;
   CameraManager* _camManager;
   AudioRecorder* _audioRecorder;
+  Preferences _preferences;
+  DeviceSettings _settings;
+  uint32_t _nextEventId;
+  uint32_t _lastEventId;
+  uint32_t _lastReconnectAttempt;
+  bool _preferencesReady;
+  bool _ntpConfigured;
 
   static WebManager* _instance;
   static void onWebSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length);
@@ -40,5 +56,12 @@ private:
   void handlePhoto();
   void handleAudio();
   void handleTelegramConfig();
+  void handleConfig();
+  void sendConfig(uint8_t clientNum);
+  void broadcastConfig();
+  bool isValidSettings(const DeviceSettings& settings) const;
+  bool saveSettings(const DeviceSettings& settings);
+  void applySettings(const DeviceSettings& settings);
+  void startNtpSync();
 };
 
