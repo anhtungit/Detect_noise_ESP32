@@ -27,11 +27,12 @@ float syncDb1 = 0.0f;
 float syncDb2 = 0.0f;
 
 // Callback cập nhật cài đặt từ giao diện Web
-void onSettingsChanged(float newRoadWidth, float newThreshold) {
-  tdoaProcessor.setRoadWidth(newRoadWidth);
-  tdoaProcessor.setThreshold(newThreshold);
-  Serial.printf("[Main] Nhận cài đặt mới: Rộng = %.1f cm, Ngưỡng = %.1f dB\n",
-    newRoadWidth, newThreshold);
+void onSettingsChanged(const DeviceSettings& settings) {
+  tdoaProcessor.setSettings(settings.roadWidthCm, settings.thresholdDb,
+    settings.lane1Pct, settings.lane2Pct, settings.cooldownMs);
+  Serial.printf("[Main] Cài đặt: Rộng = %.1f cm, Ngưỡng = %.1f dB, Làn = %.1f/%.1f%%, Cooldown = %lu ms\n",
+    settings.roadWidthCm, settings.thresholdDb, settings.lane1Pct, settings.lane2Pct,
+    (unsigned long)settings.cooldownMs);
 }
 
 // ===== TASK THU ÂM & TÍNH TOÁN TDoA TRÊN CORE 1 =====
@@ -123,10 +124,9 @@ void loop() {
   portEXIT_CRITICAL(&syncMux);
 
   if (hasEvent) {
-    // 1. Chụp ảnh bằng camera ngay khi phát hiện tiếng ồn vượt ngưỡng
-    cameraManager.capture();
-    // 2. Kích hoạt thu 1.5s tiếp theo (để tạo đoạn 3s quanh thời điểm vi phạm)
+    // Chỉ bắt đầu bằng chứng một lần khi bộ ghi âm sẵn sàng nhận sự kiện mới.
     audioRecorder.trigger();
+    cameraManager.capture();
     webManager.broadcastEvent(evCopy);
   }
 

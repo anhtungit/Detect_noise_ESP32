@@ -18,7 +18,7 @@ public:
   void feedSamples(const float* signal1, const float* signal2, int count);
 
   // Kích hoạt ghi âm khi có tiếng ồn vượt ngưỡng
-  void trigger();
+  bool trigger();
 
   // Kiểm tra xem đã hoàn tất đóng gói 3s chưa
   bool isReady();
@@ -35,6 +35,7 @@ private:
   int _ringHead;
 
   bool _isCapturing;
+  bool _isExporting;
   int _postRemaining;
   volatile bool _ready;
 
@@ -43,5 +44,5 @@ private:
   SemaphoreHandle_t _wavMutex;
 
   void writeWavHeader(uint8_t* buf, uint32_t pcmDataBytes, uint32_t sampleRate, uint16_t channels, uint16_t bitsPerSample);
-  void exportWav(int snapshotHead);
+  bool exportWav(int snapshotHead);
 };

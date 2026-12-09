@@ -5,6 +5,7 @@ AudioRecorder::AudioRecorder()
     _ringBuffer(nullptr),
     _ringHead(0),
     _isCapturing(false),
+    _isExporting(false),
     _postRemaining(0),
     _ready(false),
     _wavBuffer(nullptr),
@@ -27,6 +28,11 @@ bool AudioRecorder::begin() {
 
   if (!_ringBuffer || !_wavBuffer) {
     Serial.println("[AudioRecorder] LỖI: Không thể cấp phát bộ đệm ghi âm trong PSRAM!");
+    _initialized = false;
+    return false;
+  }
+  if (!_wavMutex) {
+    Serial.println("[AudioRecorder] LỖI: Không thể tạo mutex cho WAV.");
     _initialized = false;
     return false;
   }
@@ -72,16 +78,24 @@ void AudioRecorder::writeWavHeader(uint8_t* buf, uint32_t pcmDataBytes, uint32_t
 
 void AudioRecorder::feedSamples(const float* signal1, const float* signal2, int count) {
   if (!_initialized) return;
+  if (!signal1 || !signal2 || count < 0 || count > AUDIO_BUFFER_SAMPLES) {
+    Serial.println("[AudioRecorder] LỖI: Khối mẫu đầu vào không hợp lệ.");
+    return;
+  }
 
   bool shouldExport = false;
   int snapshotHead = 0;
+  int16_t converted[AUDIO_BUFFER_SAMPLES];
+
+  for (int i = 0; i < count; i++) {
+    const float mix = (signal1[i] + signal2[i]) * 0.5f;
+    const int32_t s16 = (int32_t)(mix / 256.0f);
+    converted[i] = (int16_t)constrain(s16, -32768, 32767);
+  }
 
   portENTER_CRITICAL(&_mux);
   for (int i = 0; i < count; i++) {
-    // Trộn 2 micro và chuyển đổi 24-bit sang 16-bit PCM
-    float mix = (signal1[i] + signal2[i]) * 0.5f;
-    int32_t s16 = (int32_t)(mix / 256.0f);
-    _ringBuffer[_ringHead] = (int16_t)constrain(s16, -32768, 32767);
+    _ringBuffer[_ringHead] = converted[i];
     _ringHead = (_ringHead + 1) % REC_TOTAL_SAMPLES;
   }
 
@@ -89,6 +103,7 @@ void AudioRecorder::feedSamples(const float* signal1, const float* signal2, int 
     _postRemaining -= count;
     if (_postRemaining <= 0) {
       _isCapturing = false;
+      _isExporting = true;
       shouldExport = true;
       snapshotHead = _ringHead;
     }
@@ -96,39 +111,49 @@ void AudioRecorder::feedSamples(const float* signal1, const float* signal2, int 
   portEXIT_CRITICAL(&_mux);
 
   if (shouldExport) {
-    exportWav(snapshotHead);
+    const bool exported = exportWav(snapshotHead);
     portENTER_CRITICAL(&_mux);
-    _ready = true;
+    _isExporting = false;
+    _ready = exported;
     portEXIT_CRITICAL(&_mux);
   }
 }
 
-void AudioRecorder::trigger() {
-  if (!_initialized) return;
+bool AudioRecorder::trigger() {
+  if (!_initialized) return false;
 
   portENTER_CRITICAL(&_mux);
+  if (_isCapturing || _isExporting || _ready) {
+    portEXIT_CRITICAL(&_mux);
+    return false;
+  }
   // Bắt đầu thu 1.5s tiếp theo (hệ thống đã có sẵn 1.5s trước đó trong ring buffer)
   _isCapturing = true;
   _postRemaining = REC_POST_SAMPLES;
   portEXIT_CRITICAL(&_mux);
 
   Serial.println("[AudioRecorder] Đã kích hoạt ghi âm 3s (1.5s trước + 1.5s sau tiếng ồn)...");
+  return true;
 }
 
-void AudioRecorder::exportWav(int snapshotHead) {
-  if (lockWav(500)) {
-    // Trích xuất tuần tự 144,000 mẫu bắt đầu từ điểm cũ nhất (snapshotHead)
-    int16_t* pcmDest = (int16_t*)(_wavBuffer + WAV_HEADER_SIZE);
-    int firstPart = REC_TOTAL_SAMPLES - snapshotHead;
-    int secondPart = snapshotHead;
-
-    memcpy(pcmDest, &_ringBuffer[snapshotHead], firstPart * sizeof(int16_t));
-    if (secondPart > 0) {
-      memcpy(pcmDest + firstPart, &_ringBuffer[0], secondPart * sizeof(int16_t));
-    }
-    unlockWav();
+bool AudioRecorder::exportWav(int snapshotHead) {
+  if (!lockWav(500)) {
+    Serial.println("[AudioRecorder] LỖI: Không khóa được bộ đệm WAV để xuất dữ liệu.");
+    return false;
   }
+
+  // Trích xuất tuần tự 144,000 mẫu bắt đầu từ điểm cũ nhất (snapshotHead)
+  int16_t* pcmDest = (int16_t*)(_wavBuffer + WAV_HEADER_SIZE);
+  int firstPart = REC_TOTAL_SAMPLES - snapshotHead;
+  int secondPart = snapshotHead;
+
+  memcpy(pcmDest, &_ringBuffer[snapshotHead], firstPart * sizeof(int16_t));
+  if (secondPart > 0) {
+    memcpy(pcmDest + firstPart, &_ringBuffer[0], secondPart * sizeof(int16_t));
+  }
+  unlockWav();
   Serial.println("[AudioRecorder] Đã hoàn tất đóng gói file WAV 3 giây!");
+  return true;
 }
 
 bool AudioRecorder::isReady() {

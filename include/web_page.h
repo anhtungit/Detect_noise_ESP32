@@ -712,6 +712,10 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 
     let roadWidth = parseFloat(localStorage.getItem('cfg_width') || '30');
     let threshold = parseFloat(localStorage.getItem('cfg_thresh') || '75');
+    let lane1Pct = 38.5;
+    let lane2Pct = 74.0;
+    let cooldownMs = 2500;
+    let activeEventId = null;
 
     if (threshSlider) threshSlider.value = threshold;
     if (widthSlider) widthSlider.value = roadWidth;
@@ -1026,7 +1030,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 
     // Đồng bộ cài đặt cảm biến qua WebSocket
     let sendTimeout = null;
-    function syncSettingsToWs() {
+    function syncSettingsToWs(sendToDevice = true) {
       if (threshSlider) threshSlider.value = threshold;
       if (widthSlider) widthSlider.value = roadWidth;
       if (threshVal) threshVal.textContent = threshold + ' dB';
@@ -1038,9 +1042,17 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
       if (m2Thresh) m2Thresh.style.left = threshPct + '%';
 
       clearTimeout(sendTimeout);
+      if (!sendToDevice) return;
       sendTimeout = setTimeout(() => {
         if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ cmd: "set", width: roadWidth, thresh: threshold }));
+          ws.send(JSON.stringify({
+            cmd: "set",
+            width: roadWidth,
+            thresh: threshold,
+            lane1Pct: lane1Pct,
+            lane2Pct: lane2Pct,
+            cooldownMs: cooldownMs
+          }));
         }
       }, 150);
     }
@@ -1743,7 +1755,6 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
       ws.onopen = () => {
         connDot.className = 'dot';
         connText.textContent = 'Đã kết nối';
-        syncSettingsToWs();
         ws.send(JSON.stringify({ cmd: "sync_time", time: Math.floor(Date.now() / 1000) }));
 
         const checkImg = new Image();
@@ -1767,6 +1778,18 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         try {
           const d = JSON.parse(event.data);
 
+          if (d.config) {
+            const config = d.config;
+            if (Number.isFinite(config.roadWidth)) roadWidth = config.roadWidth;
+            if (Number.isFinite(config.thresholdDb)) threshold = config.thresholdDb;
+            if (Number.isFinite(config.lane1Pct)) lane1Pct = config.lane1Pct;
+            if (Number.isFinite(config.lane2Pct)) lane2Pct = config.lane2Pct;
+            if (Number.isFinite(config.cooldownMs)) cooldownMs = config.cooldownMs;
+            localStorage.setItem('cfg_width', roadWidth);
+            localStorage.setItem('cfg_thresh', threshold);
+            syncSettingsToWs(false);
+          }
+
           if (d.live) {
             const m1 = d.live.m1;
             const m2 = d.live.m2;
@@ -1778,6 +1801,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 
           if (d.event) {
             const ev = d.event;
+            activeEventId = ev.id;
             pendingTgPhotoReady = false;
             pendingTgAudioReady = false;
             pendingTgSent = false;
@@ -1855,7 +1879,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
             };
           }
 
-          if (d.audio_ready) {
+          if (d.audio_ready && (d.id == null || d.id === activeEventId)) {
             const audioPlayer = document.getElementById('audioPlayer');
             const btnDownloadAudio = document.getElementById('btnDownloadAudio');
             const audioStatus = document.getElementById('audioStatus');
