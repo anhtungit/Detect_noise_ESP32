@@ -181,9 +181,20 @@ class ESP32Bridge:
     def _apply_config(self, cfg):
         if not isinstance(cfg, dict):
             return
-        for key in ("width", "thresh", "lane1_pct", "lane2_pct", "cooldown_ms"):
-            if key in cfg and cfg[key] is not None:
-                self.config[key] = float(cfg[key]) if key != "cooldown_ms" else int(cfg[key])
+        key_map = {
+            "width": ("width", "roadWidth"),
+            "thresh": ("thresh", "thresholdDb"),
+            "lane1_pct": ("lane1_pct", "lane1Pct"),
+            "lane2_pct": ("lane2_pct", "lane2Pct"),
+            "cooldown_ms": ("cooldown_ms", "cooldownMs"),
+        }
+        for target_key, aliases in key_map.items():
+            for alias in aliases:
+                if alias in cfg and cfg[alias] is not None:
+                    self.config[target_key] = (
+                        int(cfg[alias]) if target_key == "cooldown_ms" else float(cfg[alias])
+                    )
+                    break
 
     async def sync_config(self, client: httpx.AsyncClient):
         try:

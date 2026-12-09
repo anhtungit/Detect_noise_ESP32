@@ -1,5 +1,6 @@
 .pio/
 .venv/
+.venv312/
 .kombai/
 __pycache__/
 *.pyc

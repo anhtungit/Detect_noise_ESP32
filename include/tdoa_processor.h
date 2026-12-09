@@ -57,9 +57,15 @@ private:
     float y2;
   };
   BiquadState _highPass1;
+  BiquadState _highPass1b;
   BiquadState _highPass2;
+  BiquadState _highPass2b;
   BiquadState _lowPass1;
   BiquadState _lowPass2;
+
+  float _noiseFloorDb;
+  bool _noiseFloorInit;
+  uint32_t _lastAboveTime;
 
   // Thuật toán Tương Quan Chéo (Cross-Correlation)
   float calculateBestLag(int maxDelaySamples, float& outMaxCorrelation);

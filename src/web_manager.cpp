@@ -281,9 +281,10 @@ void WebManager::begin() {
     startNtpSync();
   } else {
     Serial.println("\n[WebManager] Khong the ket noi Wi-Fi! Bat che do AP du phong...");
-    WiFi.mode(WIFI_AP_STA);
+    WiFi.disconnect(true);
+    delay(100);
+    WiFi.mode(WIFI_AP);
     WiFi.softAP(AP_SSID_NAME, AP_PASSWORD);
-    WiFi.begin(WIFI_STA_SSID, WIFI_STA_PASS);
     delay(100);
     Serial.print("[WebManager] Dia chi Web AP:   http://");
     Serial.println(WiFi.softAPIP());
@@ -309,14 +310,16 @@ void WebManager::begin() {
 void WebManager::handle() {
   _server.handleClient();
   _webSocket.loop();
-  if (WiFi.status() == WL_CONNECTED) {
-    startNtpSync();
-  } else {
-    _ntpConfigured = false;
-    const uint32_t now = millis();
-    if (now - _lastReconnectAttempt >= 10000) {
-      _lastReconnectAttempt = now;
-      WiFi.reconnect();
+  if (WiFi.getMode() == WIFI_STA) {
+    if (WiFi.status() == WL_CONNECTED) {
+      startNtpSync();
+    } else {
+      _ntpConfigured = false;
+      const uint32_t now = millis();
+      if (now - _lastReconnectAttempt >= 10000) {
+        _lastReconnectAttempt = now;
+        WiFi.reconnect();
+      }
     }
   }
 }

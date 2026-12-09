@@ -34,8 +34,8 @@
 // ===== CẤU HÌNH WI-FI (STATION & DỰ PHÒNG AP) =====
 // #define WIFI_STA_SSID         "local_nitro5"
 // #define WIFI_STA_PASS         "12345678"
-#define WIFI_STA_SSID         "VNPT-HIEU"
-#define WIFI_STA_PASS         "hieu592001"
+#define WIFI_STA_SSID         "PTIT_B5"
+#define WIFI_STA_PASS         ""
 #define AP_SSID_NAME          "ESP32-Audio-Spectrum"
 #define AP_PASSWORD           "12345678"
 #define MDNS_HOST_NAME        "esp32"

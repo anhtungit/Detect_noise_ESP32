@@ -52,8 +52,8 @@ void clearFilterState(State& state) {
   state.y2 = 0.0f;
 }
 
-const BiquadCoefficients HIGH_PASS_300 = makeBiquad(true, 300.0f);
-const BiquadCoefficients LOW_PASS_4000 = makeBiquad(false, 4000.0f);
+const BiquadCoefficients HIGH_PASS_1200 = makeBiquad(true, 1200.0f);
+const BiquadCoefficients LOW_PASS_4500 = makeBiquad(false, 4500.0f);
 }
 
 TDoAProcessor::TDoAProcessor()
@@ -76,9 +76,14 @@ TDoAProcessor::TDoAProcessor()
     _accumTimeDiffUs(0.0f),
     _accumPosCm(0.0f),
     _accumCorrelation(0.0f),
-    _accumWeight(0.0f) {
+    _accumWeight(0.0f),
+    _noiseFloorDb(55.0f),
+    _noiseFloorInit(false),
+    _lastAboveTime(0) {
   clearFilterState(_highPass1);
+  clearFilterState(_highPass1b);
   clearFilterState(_highPass2);
+  clearFilterState(_highPass2b);
   clearFilterState(_lowPass1);
   clearFilterState(_lowPass2);
 }
@@ -193,21 +198,27 @@ bool TDoAProcessor::process(NoiseEvent& outEvent, float& outLiveDb1, float& outL
   int32_t mean1 = sum1 / AUDIO_BUFFER_SAMPLES;
   int32_t mean2 = sum2 / AUDIO_BUFFER_SAMPLES;
 
-  int64_t sumSq1 = 0, sumSq2 = 0;
+  double sumSq1 = 0.0, sumSq2 = 0.0;
   for (int i = 0; i < AUDIO_BUFFER_SAMPLES; i++) {
-    float v1 = (float)((_rawBuffer[i * 2] >> 8) - mean1);
-    float v2 = (float)((_rawBuffer[i * 2 + 1] >> 8) - mean2);
+    const float v1 = (float)((_rawBuffer[i * 2] >> 8) - mean1);
+    const float v2 = (float)((_rawBuffer[i * 2 + 1] >> 8) - mean2);
+    // Giữ nguyên tín hiệu gốc cho AudioRecorder ghi WAV 3s nghe tự nhiên
     _mic1Signal[i] = v1;
     _mic2Signal[i] = v2;
-    _filteredMic1[i] = filterSample(filterSample(v1, HIGH_PASS_300, _highPass1), LOW_PASS_4000, _lowPass1);
-    _filteredMic2[i] = filterSample(filterSample(v2, HIGH_PASS_300, _highPass2), LOW_PASS_4000, _lowPass2);
-    sumSq1 += (int64_t)(v1 * v1);
-    sumSq2 += (int64_t)(v2 * v2);
+    // Lọc High-Pass bậc 4 ở 1200Hz + Low-Pass 4500Hz để cắt tiếng nói trầm trong lớp
+    const float hp1 = filterSample(filterSample(v1, HIGH_PASS_1200, _highPass1), HIGH_PASS_1200, _highPass1b);
+    const float hp2 = filterSample(filterSample(v2, HIGH_PASS_1200, _highPass2), HIGH_PASS_1200, _highPass2b);
+    const float f1 = filterSample(hp1, LOW_PASS_4500, _lowPass1);
+    const float f2 = filterSample(hp2, LOW_PASS_4500, _lowPass2);
+    _filteredMic1[i] = f1;
+    _filteredMic2[i] = f2;
+    sumSq1 += (double)f1 * (double)f1;
+    sumSq2 += (double)f2 * (double)f2;
   }
 
-  // 2. Tính mức dB của 2 mic (chuẩn dBSPL theo datasheet INMP441: -26 dBFS tại 94 dBSPL => 0 dBFS = 120 dBSPL)
-  float rms1 = sqrt((float)sumSq1 / AUDIO_BUFFER_SAMPLES);
-  float rms2 = sqrt((float)sumSq2 / AUDIO_BUFFER_SAMPLES);
+  // 2. Tính mức dB trên dải 1200-4500 Hz (chuẩn dBSPL theo datasheet INMP441)
+  float rms1 = sqrt((float)(sumSq1 / AUDIO_BUFFER_SAMPLES));
+  float rms2 = sqrt((float)(sumSq2 / AUDIO_BUFFER_SAMPLES));
   float dbFS1 = 20.0f * log10(max(rms1, 1.0f) / 8388608.0f);
   float dbFS2 = 20.0f * log10(max(rms2, 1.0f) / 8388608.0f);
   float db1 = constrain(dbFS1 + 120.0f, 0.0f, 130.0f);
@@ -218,26 +229,42 @@ bool TDoAProcessor::process(NoiseEvent& outEvent, float& outLiveDb1, float& outL
   outLiveDb2 = db2;
 
   const uint32_t now = millis();
-  if (!_noiseActive) {
-    if (maxDb < thresholdDb) return false;
-    _noiseActive = true;
-    _eventEmittedForBurst = false;
-    resetAccumulation();
-  } else if (maxDb < (thresholdDb - 4.0f)) {
-    _noiseActive = false;
-    _eventEmittedForBurst = false;
-    resetAccumulation();
-    return false;
+  if (!_noiseFloorInit) {
+    _noiseFloorDb = maxDb;
+    _noiseFloorInit = true;
+  } else if (!_noiseActive) {
+    // Cập nhật chậm nền ồn môi trường trong lớp học
+    _noiseFloorDb = 0.985f * _noiseFloorDb + 0.015f * maxDb;
+  }
+  const float effectiveThresh = max(thresholdDb, _noiseFloorDb + 8.0f);
+
+  if (maxDb >= effectiveThresh) {
+    _lastAboveTime = now;
+    if (!_noiseActive) {
+      _noiseActive = true;
+      _eventEmittedForBurst = false;
+      resetAccumulation();
+    }
+  } else {
+    if (!_noiseActive) return false;
+    // Cho phép hụt ngắn < 300ms trong 1 đợt còi/ồn trước khi reset
+    if (maxDb < (effectiveThresh - 4.0f) && (now - _lastAboveTime > 300)) {
+      _noiseActive = false;
+      _eventEmittedForBurst = false;
+      resetAccumulation();
+      return false;
+    }
+    if (maxDb < effectiveThresh) return false;
   }
 
-  if (_eventEmittedForBurst || maxDb < thresholdDb) return false;
+  if (_eventEmittedForBurst) return false;
 
   int maxDelaySamples = (int)ceil((roadWidthCm / SPEED_OF_SOUND_CM_S) * AUDIO_SAMPLE_RATE) + 4;
   if (maxDelaySamples > 200) maxDelaySamples = 200;
 
   float maxCorr = 0.0f;
   const float bestLag = calculateBestLag(maxDelaySamples, maxCorr);
-  if (maxCorr < 0.35f) return false;
+  if (maxCorr < 0.30f) return false;
 
   const float timeDiffSec = bestLag / (float)AUDIO_SAMPLE_RATE;
   const float timeDiffUs = timeDiffSec * 1000000.0f;
@@ -249,7 +276,8 @@ bool TDoAProcessor::process(NoiseEvent& outEvent, float& outLiveDb1, float& outL
   const float ampWeight = constrain(dbDiff * 0.4f, -roadWidthCm * 0.25f, roadWidthCm * 0.25f);
   posCm = constrain(posCm - ampWeight, 0.0f, roadWidthCm);
 
-  if (_accumCount < NOISE_AVG_COUNT) {
+  const int triggerSamples = 15;
+  if (_accumCount < triggerSamples) {
     _accumMaxDb += maxDb * maxCorr;
     _accumDb1 += db1 * maxCorr;
     _accumDb2 += db2 * maxCorr;
@@ -260,7 +288,7 @@ bool TDoAProcessor::process(NoiseEvent& outEvent, float& outLiveDb1, float& outL
     _accumCount++;
   }
 
-  if (_accumCount >= NOISE_AVG_COUNT &&
+  if (_accumCount >= triggerSamples &&
       (!_hasEmittedEvent || (now - _lastEventTime >= cooldownMs))) {
     const float avgMaxDb = _accumMaxDb / _accumWeight;
     const float avgDb1 = _accumDb1 / _accumWeight;
@@ -293,7 +321,7 @@ bool TDoAProcessor::process(NoiseEvent& outEvent, float& outLiveDb1, float& outL
 
     const char* laneNames[] = {"KHÔNG RÕ", "LÀN 1 (TRÁI)", "LÀN 2 (GIỮA)", "LÀN 3 (PHẢI)"};
     Serial.printf("[TDoA] (TB %d lần) Tiếng ồn: %.1f dB | Δt: %.1f us | Corr: %.2f | Vị trí: %.1f cm / %.1f cm (%.1f%%) => %s\n",
-      NOISE_AVG_COUNT, avgMaxDb, avgTimeDiffUs, outEvent.correlation, avgPosCm, roadWidthCm, avgPosPercent, laneNames[lane]);
+      triggerSamples, avgMaxDb, avgTimeDiffUs, outEvent.correlation, avgPosCm, roadWidthCm, avgPosPercent, laneNames[lane]);
 
     resetAccumulation();
     return true;
