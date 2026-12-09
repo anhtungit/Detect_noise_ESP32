@@ -66,8 +66,19 @@ void audioTask(void* param) {
 WebManager webManager;
 CameraManager cameraManager;
 
+// ===== TASK XỬ LÝ HTTP SERVER TRÊN CORE 0 (KHÔNG CHẶN WEBSOCKET/TDoA) =====
+void httpTask(void* param) {
+  while (true) {
+    webManager.handleHttp();
+    vTaskDelay(pdMS_TO_TICKS(2));
+  }
+}
+
 void setup() {
   Serial.begin(115200);
+#if ARDUINO_USB_CDC_ON_BOOT
+  Serial.setTxTimeoutMs(0);
+#endif
   delay(500);
 
   Serial.println("\n=======================================================");
@@ -86,13 +97,24 @@ void setup() {
   // 3. Khởi tạo Bộ đệm ghi âm 3 giây trong PSRAM
   audioRecorder.begin();
 
-  // 4. Khởi chạy Audio TDoA Task trên Core 1
+  // 4. Khởi chạy HTTP Server Task trên Core 0 (tránh nghẽn WebSocket trên Core 1)
+  xTaskCreatePinnedToCore(
+    httpTask,
+    "HTTP_ServerTask",
+    8192,
+    NULL,
+    1,
+    NULL,
+    0 // Ghim Core 0
+  );
+
+  // 5. Khởi chạy Audio TDoA Task trên Core 1
   xTaskCreatePinnedToCore(
     audioTask,
     "TDoA_AudioTask",
     8192,
     NULL,
-    1,
+    2,
     NULL,
     1 // Ghim Core 1
   );

@@ -4,13 +4,15 @@
 #include <camera_manager.h>
 #include <audio_recorder.h>
 #include <ArduinoJson.h>
+#include <esp_wifi.h>
 
 WebManager* WebManager::_instance = nullptr;
 
 WebManager::WebManager()
   : _server(80), _webSocket(81), _settingsCallback(nullptr), _camManager(nullptr), _audioRecorder(nullptr),
     _settings{DEFAULT_ROAD_WIDTH_CM, DEFAULT_THRESHOLD_DB, LANE_1_MAX_PCT, LANE_2_MAX_PCT, 2500},
-    _nextEventId(0), _lastEventId(0), _lastReconnectAttempt(0), _preferencesReady(false), _ntpConfigured(false) {
+    _nextEventId(0), _lastEventId(0), _lastReconnectAttempt(0), _preferencesReady(false), _ntpConfigured(false),
+    _settingsMux(portMUX_INITIALIZER_UNLOCKED) {
   _instance = this;
 }
 
@@ -108,6 +110,29 @@ void WebManager::handleRoot() {
   _server.send(200, "text/html; charset=utf-8", INDEX_HTML);
 }
 
+void WebManager::sendBufferChunked(const uint8_t* data, size_t totalSize, const char* contentType) {
+  _server.setContentLength(totalSize);
+  _server.send(200, contentType, "");
+  WiFiClient client = _server.client();
+  client.setNoDelay(true);
+  const size_t chunkSize = 4096;
+  size_t sent = 0;
+  int stallCount = 0;
+
+  while (sent < totalSize && client.connected()) {
+    const size_t toSend = min(chunkSize, totalSize - sent);
+    const size_t written = client.write(data + sent, toSend);
+    if (written == 0) {
+      if (++stallCount > 2000) break;
+      vTaskDelay(pdMS_TO_TICKS(1));
+      continue;
+    }
+    stallCount = 0;
+    sent += written;
+    taskYIELD();
+  }
+}
+
 void WebManager::handlePhoto() {
   if (_camManager && _camManager->hasPhoto()) {
     if (_camManager->lockPhoto(100)) {
@@ -117,7 +142,7 @@ void WebManager::handlePhoto() {
       if (_server.hasArg("dl")) {
         _server.sendHeader("Content-Disposition", "attachment; filename=\"evidence.jpg\"");
       }
-      _server.send_P(200, "image/jpeg", (const char*)_camManager->getLatestPhotoData(), _camManager->getLatestPhotoSize());
+      sendBufferChunked(_camManager->getLatestPhotoData(), _camManager->getLatestPhotoSize(), "image/jpeg");
       _camManager->unlockPhoto();
       return;
     }
@@ -132,7 +157,7 @@ void WebManager::handleAudio() {
       _server.sendHeader("Pragma", "no-cache");
       _server.sendHeader("Expires", "-1");
       _server.sendHeader("Content-Disposition", "inline; filename=\"evidence_3s.wav\"");
-      _server.send_P(200, "audio/wav", (const char*)_audioRecorder->getWavData(), _audioRecorder->getWavSize());
+      sendBufferChunked(_audioRecorder->getWavData(), _audioRecorder->getWavSize(), "audio/wav");
       _audioRecorder->unlockWav();
       return;
     }
@@ -141,13 +166,18 @@ void WebManager::handleAudio() {
 }
 
 void WebManager::handleConfig() {
+  DeviceSettings cfg;
+  portENTER_CRITICAL(&_settingsMux);
+  cfg = _settings;
+  portEXIT_CRITICAL(&_settingsMux);
+
   JsonDocument document;
   JsonObject config = document["config"].to<JsonObject>();
-  config["roadWidth"] = _settings.roadWidthCm;
-  config["thresholdDb"] = _settings.thresholdDb;
-  config["lane1Pct"] = _settings.lane1Pct;
-  config["lane2Pct"] = _settings.lane2Pct;
-  config["cooldownMs"] = _settings.cooldownMs;
+  config["roadWidth"] = cfg.roadWidthCm;
+  config["thresholdDb"] = cfg.thresholdDb;
+  config["lane1Pct"] = cfg.lane1Pct;
+  config["lane2Pct"] = cfg.lane2Pct;
+  config["cooldownMs"] = cfg.cooldownMs;
   String json;
   serializeJson(document, json);
   _server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
@@ -210,8 +240,10 @@ bool WebManager::saveSettings(const DeviceSettings& settings) {
 }
 
 void WebManager::applySettings(const DeviceSettings& settings) {
+  portENTER_CRITICAL(&_settingsMux);
   _settings = settings;
-  if (_settingsCallback) _settingsCallback(_settings);
+  portEXIT_CRITICAL(&_settingsMux);
+  if (_settingsCallback) _settingsCallback(settings);
 }
 
 void WebManager::startNtpSync() {
@@ -261,6 +293,8 @@ void WebManager::begin() {
   applySettings(_settings);
 
   WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  esp_wifi_set_ps(WIFI_PS_NONE);
   WiFi.setAutoReconnect(true);
   WiFi.begin(WIFI_STA_SSID, WIFI_STA_PASS);
 
@@ -275,6 +309,8 @@ void WebManager::begin() {
   }
 
   if (WiFi.status() == WL_CONNECTED) {
+    WiFi.setSleep(false);
+    esp_wifi_set_ps(WIFI_PS_NONE);
     Serial.println("\n[WebManager] Da ket noi Wi-Fi thanh cong!");
     Serial.print("[WebManager] Dia chi IP STA:   http://");
     Serial.println(WiFi.localIP());
@@ -307,8 +343,11 @@ void WebManager::begin() {
   Serial.println("[WebManager] Web Server & WebSocket đã sẵn sàng!");
 }
 
-void WebManager::handle() {
+void WebManager::handleHttp() {
   _server.handleClient();
+}
+
+void WebManager::handle() {
   _webSocket.loop();
   if (WiFi.getMode() == WIFI_STA) {
     if (WiFi.status() == WL_CONNECTED) {

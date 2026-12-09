@@ -735,6 +735,8 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     let pendingTgPhotoReady = false;
     let pendingTgAudioReady = false;
     let pendingTgSent = false;
+    let latestAudioBlob = null;
+    let latestAudioObjectUrl = null;
 
     function switchTab(tabName) {
       const isLive = (tabName === 'live');
@@ -1665,49 +1667,57 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
       ].join('\n');
 
       try {
-        let photoSent = false;
-        let audioSent = false;
-
-        // 1. Gửi ảnh bằng chứng (ưu tiên ảnh đã đóng dấu OSD, fallback tải /photo.jpg)
+        // 1. Chuẩn bị ảnh & âm thanh (ưu tiên dùng lại blob đã cache, không tải lại từ ESP32)
         let photoBlob = await createStampedPhotoBlob();
         if (!photoBlob) {
           const pRes = await fetch('/photo.jpg?tg=' + Date.now());
           if (pRes.ok) photoBlob = await pRes.blob();
         }
+
+        let audioBlob = latestAudioBlob;
+        if (!audioBlob) {
+          const aRes = await fetch('/audio.wav?tg=' + Date.now());
+          if (aRes.ok) audioBlob = await aRes.blob();
+        }
+
+        const uploadTasks = [];
         if (photoBlob) {
           const photoForm = new FormData();
           photoForm.append('chat_id', chatId);
           photoForm.append('caption', caption);
           photoForm.append('photo', photoBlob, 'evidence.jpg');
-          const resPhoto = await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/sendPhoto`, {
-            method: 'POST',
-            body: photoForm
-          });
-          const photoJson = await resPhoto.json();
-          if (!resPhoto.ok || !photoJson.ok) {
-            throw new Error(photoJson.description || `HTTP ${resPhoto.status}`);
-          }
-          photoSent = true;
+          uploadTasks.push(
+            fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/sendPhoto`, {
+              method: 'POST',
+              body: photoForm
+            }).then(async (res) => {
+              const json = await res.json();
+              if (!res.ok || !json.ok) throw new Error(json.description || `HTTP ${res.status}`);
+              return 'photo';
+            })
+          );
         }
 
-        // 2. Gửi file âm thanh WAV 3s
-        const aRes = await fetch('/audio.wav?tg=' + Date.now());
-        if (aRes.ok) {
-          const audioBlob = await aRes.blob();
+        if (audioBlob) {
           const audioForm = new FormData();
           audioForm.append('chat_id', chatId);
           audioForm.append('caption', `🔊 Bằng chứng âm thanh 3s (${evInfo.dateTime})`);
           audioForm.append('audio', audioBlob, 'evidence_3s.wav');
-          const resAudio = await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/sendAudio`, {
-            method: 'POST',
-            body: audioForm
-          });
-          const audioJson = await resAudio.json();
-          if (!resAudio.ok || !audioJson.ok) {
-            throw new Error(audioJson.description || `HTTP ${resAudio.status}`);
-          }
-          audioSent = true;
+          uploadTasks.push(
+            fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/sendAudio`, {
+              method: 'POST',
+              body: audioForm
+            }).then(async (res) => {
+              const json = await res.json();
+              if (!res.ok || !json.ok) throw new Error(json.description || `HTTP ${res.status}`);
+              return 'audio';
+            })
+          );
         }
+
+        const results = await Promise.all(uploadTasks);
+        const photoSent = results.includes('photo');
+        const audioSent = results.includes('audio');
 
         const timeDone = new Date().toLocaleTimeString('vi-VN');
         const detail = [photoSent ? 'Ảnh' : null, audioSent ? 'WAV' : null].filter(Boolean).join(' + ') || 'Tin nhắn';
@@ -1805,6 +1815,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
             pendingTgPhotoReady = false;
             pendingTgAudioReady = false;
             pendingTgSent = false;
+            latestAudioBlob = null;
 
             if (eventDbEl) eventDbEl.innerHTML = ev.db.toFixed(1) + ' <span style="font-size: 0.9rem; color: var(--dim);">dB</span>';
 
@@ -1885,16 +1896,41 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
             const audioStatus = document.getElementById('audioStatus');
             const audioSection = document.getElementById('audioSection');
             if (audioSection) audioSection.style.display = 'flex';
-            if (audioPlayer) {
-              audioPlayer.src = '/audio.wav?t=' + Date.now();
-            }
-            if (btnDownloadAudio) btnDownloadAudio.style.display = 'inline-flex';
             if (audioStatus) {
-              audioStatus.textContent = 'Sẵn sàng (3s WAV)';
-              audioStatus.style.color = 'var(--green)';
+              audioStatus.textContent = 'Đang tải WAV 3s...';
+              audioStatus.style.color = 'var(--accent)';
             }
-            pendingTgAudioReady = true;
-            tryAutoSendTelegram();
+            fetch('/audio.wav?t=' + Date.now())
+              .then((res) => {
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+                return res.blob();
+              })
+              .then((blob) => {
+                latestAudioBlob = blob;
+                if (latestAudioObjectUrl) URL.revokeObjectURL(latestAudioObjectUrl);
+                latestAudioObjectUrl = URL.createObjectURL(blob);
+                if (audioPlayer) audioPlayer.src = latestAudioObjectUrl;
+                if (btnDownloadAudio) {
+                  btnDownloadAudio.href = latestAudioObjectUrl;
+                  btnDownloadAudio.style.display = 'inline-flex';
+                }
+                if (audioStatus) {
+                  audioStatus.textContent = 'Sẵn sàng (3s WAV)';
+                  audioStatus.style.color = 'var(--green)';
+                }
+                pendingTgAudioReady = true;
+                tryAutoSendTelegram();
+              })
+              .catch(() => {
+                if (audioPlayer) audioPlayer.src = '/audio.wav?t=' + Date.now();
+                if (btnDownloadAudio) btnDownloadAudio.style.display = 'inline-flex';
+                if (audioStatus) {
+                  audioStatus.textContent = 'Sẵn sàng (3s WAV)';
+                  audioStatus.style.color = 'var(--green)';
+                }
+                pendingTgAudioReady = true;
+                tryAutoSendTelegram();
+              });
           }
 
           if (d.cam_ok) {

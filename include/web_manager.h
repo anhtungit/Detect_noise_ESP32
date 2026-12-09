@@ -25,6 +25,7 @@ public:
   WebManager();
   void begin();
   void handle();
+  void handleHttp();
 
   void setSettingsCallback(SettingsCallback cb) { _settingsCallback = cb; }
   void setCameraManager(CameraManager* cam) { _camManager = cam; }
@@ -48,6 +49,7 @@ private:
   uint32_t _lastReconnectAttempt;
   bool _preferencesReady;
   bool _ntpConfigured;
+  mutable portMUX_TYPE _settingsMux;
 
   static WebManager* _instance;
   static void onWebSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length);
@@ -55,6 +57,7 @@ private:
   void handleRoot();
   void handlePhoto();
   void handleAudio();
+  void sendBufferChunked(const uint8_t* data, size_t totalSize, const char* contentType);
   void handleTelegramConfig();
   void handleConfig();
   void sendConfig(uint8_t clientNum);

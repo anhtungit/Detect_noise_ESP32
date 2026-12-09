@@ -89,8 +89,15 @@ def init_db(db_path=DB_PATH):
     return conn
 
 
+async def _post_telegram_file(client: httpx.AsyncClient, endpoint: str, data: dict, field: str, filename: str, abs_path: str, mime: str):
+    """Đọc file bằng chứng trên thread pool và upload lên Telegram Bot API."""
+    content = await asyncio.to_thread(lambda: open(abs_path, "rb").read())
+    res = await client.post(endpoint, data=data, files={field: (filename, content, mime)})
+    res.raise_for_status()
+
+
 async def send_telegram_evidence(row_dict, tg_cfg):
-    """Gửi ảnh HUD, ảnh crop và file WAV 3s lên Telegram Bot API."""
+    """Gửi song song ảnh HUD, ảnh crop và file WAV 3s lên Telegram Bot API."""
     token = tg_cfg.get("bot_token", "").strip()
     chat_id = tg_cfg.get("chat_id", "").strip()
     if not token or not chat_id:
@@ -105,39 +112,57 @@ async def send_telegram_evidence(row_dict, tg_cfg):
 
     try:
         async with httpx.AsyncClient(timeout=20.0) as client:
+            tasks = []
             hud_rel = row_dict.get("hud_path")
             if hud_rel:
                 hud_abs = os.path.join(EVIDENCE_DIR, hud_rel)
                 if os.path.exists(hud_abs):
-                    with open(hud_abs, "rb") as f:
-                        r = await client.post(
+                    tasks.append(
+                        _post_telegram_file(
+                            client,
                             f"{base_api}/sendPhoto",
-                            data={"chat_id": chat_id, "caption": caption},
-                            files={"photo": ("hud.jpg", f, "image/jpeg")},
+                            {"chat_id": chat_id, "caption": caption},
+                            "photo",
+                            "hud.jpg",
+                            hud_abs,
+                            "image/jpeg",
                         )
-                    r.raise_for_status()
+                    )
 
             crop_rel = row_dict.get("crop_path")
             if crop_rel:
                 crop_abs = os.path.join(EVIDENCE_DIR, crop_rel)
                 if os.path.exists(crop_abs):
-                    with open(crop_abs, "rb") as f:
-                        await client.post(
+                    tasks.append(
+                        _post_telegram_file(
+                            client,
                             f"{base_api}/sendPhoto",
-                            data={"chat_id": chat_id, "caption": "Ảnh cắt phương tiện vi phạm"},
-                            files={"photo": ("crop.jpg", f, "image/jpeg")},
+                            {"chat_id": chat_id, "caption": "Ảnh cắt phương tiện vi phạm"},
+                            "photo",
+                            "crop.jpg",
+                            crop_abs,
+                            "image/jpeg",
                         )
+                    )
 
             audio_rel = row_dict.get("audio_path")
             if audio_rel:
                 audio_abs = os.path.join(EVIDENCE_DIR, audio_rel)
                 if os.path.exists(audio_abs):
-                    with open(audio_abs, "rb") as f:
-                        await client.post(
+                    tasks.append(
+                        _post_telegram_file(
+                            client,
                             f"{base_api}/sendAudio",
-                            data={"chat_id": chat_id, "title": "evidence_3s.wav"},
-                            files={"audio": ("evidence_3s.wav", f, "audio/wav")},
+                            {"chat_id": chat_id, "title": "evidence_3s.wav"},
+                            "audio",
+                            "evidence_3s.wav",
+                            audio_abs,
+                            "audio/wav",
                         )
+                    )
+
+            if tasks:
+                await asyncio.gather(*tasks)
         return True, "Đã gửi Telegram thành công"
     except Exception as e:
         return False, f"Lỗi gửi Telegram: {e}"
@@ -326,6 +351,8 @@ class ESP32Bridge:
             rel_dir = os.path.dirname(r["hud_path"])
             abs_dir = os.path.join(EVIDENCE_DIR, rel_dir)
 
+        # Nhường trình duyệt tải /audio.wav trước để tránh tranh chấp cổng 80 trên ESP32
+        await asyncio.sleep(0.25)
         wav_res = await client.get(f"{self.http_base}/audio.wav", timeout=15.0)
         wav_res.raise_for_status()
         audio_rel = f"{rel_dir}/audio.wav"
@@ -341,12 +368,15 @@ class ESP32Bridge:
         print(f"[Audio] Đã lưu {audio_rel} ({len(wav_res.content)} bytes) cho DB #{row_id}")
 
         if row_dict and row_dict["is_violation"] == 1 and self.tg_cfg.get("auto_send"):
-            ok, msg_tg = await send_telegram_evidence(row_dict, self.tg_cfg)
-            if ok:
-                async with self.db_lock:
-                    self.db_conn.execute("UPDATE events SET telegram_sent=1 WHERE id=?", (row_id,))
-                    self.db_conn.commit()
-            print(f"[Telegram] {msg_tg}")
+            asyncio.create_task(self._send_telegram_background(row_id, row_dict))
+
+    async def _send_telegram_background(self, row_id: int, row_dict: dict):
+        ok, msg_tg = await send_telegram_evidence(row_dict, self.tg_cfg)
+        if ok:
+            async with self.db_lock:
+                self.db_conn.execute("UPDATE events SET telegram_sent=1 WHERE id=?", (row_id,))
+                self.db_conn.commit()
+        print(f"[Telegram] {msg_tg}")
 
     async def run(self):
         backoff = 1.0

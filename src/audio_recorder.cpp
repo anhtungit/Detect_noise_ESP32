@@ -137,7 +137,7 @@ bool AudioRecorder::trigger() {
 }
 
 bool AudioRecorder::exportWav(int snapshotHead) {
-  if (!lockWav(500)) {
+  if (!lockWav(1500)) {
     Serial.println("[AudioRecorder] LỖI: Không khóa được bộ đệm WAV để xuất dữ liệu.");
     return false;
   }
